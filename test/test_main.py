@@ -934,3 +934,172 @@ def test_asr_settings_still_rejects_sidecar(client, monkeypatch):
     assert r.status_code == 400
     assert "暂不提供" in r.json()["detail"]
     assert client.post("/api/settings/asr", json={"stream_engine": "funasr"}).status_code == 200
+
+
+# --- 断线续录：WS 会话暂存 + 宽限期重连 ---------------------------------------
+
+class _FakeEngine:
+    """最小流式引擎桩：记 PCM、每喂一帧产一句，支持续录与静音补齐。"""
+
+    def __init__(self):
+        self.audio = bytearray()
+        self.sentences = []
+        self.padded = 0
+        self.closed = False
+        self.started = False
+
+    async def start(self, hotwords, language):
+        self.started = True
+
+    async def feed(self, pcm):
+        self.audio.extend(pcm)
+        self.sentences.append({"text": f"句{len(self.sentences)}", "start": 0, "end": 100, "spk": 0})
+        return main.stream.StreamResult(sentences=list(self.sentences))
+
+    async def finalize(self):
+        return self.snapshot()
+
+    def snapshot(self):
+        return main.stream.StreamResult(sentences=list(self.sentences),
+                                        duration_ms=len(self.audio) // 32)
+
+    def pcm_bytes(self):
+        return bytes(self.audio)
+
+    def pad_silence(self, samples):
+        self.padded += samples
+        self.audio.extend(b"\x00\x00" * samples)
+
+    async def close(self):
+        self.closed = True
+
+
+def _ws_fakes(monkeypatch):
+    created = []
+    finalized = []
+
+    def make(cfg):
+        created.append(_FakeEngine())
+        return created[-1]
+
+    async def fake_finalize(meeting_id, result, pcm, sample_rate, cfg, task_id=None):
+        finalized.append((meeting_id, len(pcm)))
+        storage.update_meta(meeting_id, status="asr_done")
+
+    monkeypatch.setattr(main.stream, "make_engine", make)
+    monkeypatch.setattr(main.tasks, "finalize_live", fake_finalize)
+    main._live_sessions.clear()
+    return created, finalized
+
+
+def _wait_for(cond, timeout=3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if cond():
+            return
+        time.sleep(0.02)
+    raise AssertionError("condition not met in time")
+
+
+def test_realtime_disconnect_parks_and_reconnect_resumes(client, monkeypatch):
+    """断线不立刻收尾：引擎暂存宽限期，重连复用同一引擎无缝续录。"""
+    created, finalized = _ws_fakes(monkeypatch)
+    mid = storage.create_live_meeting("ws-resume")
+
+    with client.websocket_connect(f"/ws/realtime/{mid}") as ws1:
+        ws1.send_bytes(b"\x00" * 3200)
+        assert ws1.receive_json()["type"] == "sentence"
+    # 客户端断开 → 服务端应暂存会话进入宽限期，而不是立刻 finalize
+    _wait_for(lambda: mid in main._live_sessions
+              and main._live_sessions[mid]["grace_task"] is not None)
+    time.sleep(0.3)
+    assert finalized == [], "宽限期内不得落盘收尾"
+    # 模拟断线空档（>3s 才补静音）；基准是 disconnect_at（服务端发现断线时刻）
+    main._live_sessions[mid]["disconnect_at"] -= 10
+
+    with client.websocket_connect(f"/ws/realtime/{mid}") as ws2:
+        d = ws2.receive_json()
+        assert d["type"] == "resumed"
+        assert len(d["sentences"]) == 1
+        ws2.send_bytes(b"\x00" * 3200)
+        assert ws2.receive_json()["type"] == "sentence"
+        ws2.send_text('{"action": "stop"}')
+        assert ws2.receive_json()["type"] == "final"
+    assert len(created) == 1, "重连必须复用暂存的引擎，不能新建"
+    assert created[0].padded >= 10 * 16000  # ≥10s 空档补了静音
+    assert len(finalized) == 1
+    assert finalized[0][1] == len(created[0].audio)  # 两段音频 + 静音空档全部落盘
+    assert mid not in main._live_sessions
+    assert storage.get_meeting(mid)["meta"]["status"] == "asr_done"
+
+
+def test_realtime_grace_expiry_finalizes(client, monkeypatch):
+    """宽限期超时未重连：自动落盘收尾（现有兜底 + 二次识别流程）。"""
+    created, finalized = _ws_fakes(monkeypatch)
+    monkeypatch.setattr(main, "_LIVE_GRACE_S", 0.1)
+    mid = storage.create_live_meeting("ws-expiry")
+
+    with client.websocket_connect(f"/ws/realtime/{mid}") as ws1:
+        ws1.send_bytes(b"\x00" * 3200)
+        assert ws1.receive_json()["type"] == "sentence"
+    _wait_for(lambda: finalized != [])
+    assert mid not in main._live_sessions
+    assert created[0].closed is True
+    assert finalized[0][1] == 3200
+
+
+def test_realtime_connect_after_finalize_gets_final(client):
+    """会话已收尾的会议再连 WS：直接回 final，前端据此跳详情页。"""
+    main._live_sessions.clear()
+    mid = storage.create_live_meeting("ws-done")
+    storage.update_meta(mid, status="asr_done")
+    with client.websocket_connect(f"/ws/realtime/{mid}") as ws:
+        assert ws.receive_json()["type"] == "final"
+
+
+def test_realtime_second_active_connection_rejected(client, monkeypatch):
+    """同一场会只允许一个活跃实时连接，防两个实时页互踩。"""
+    created, _ = _ws_fakes(monkeypatch)
+    mid = storage.create_live_meeting("ws-double")
+    with client.websocket_connect(f"/ws/realtime/{mid}") as ws1:
+        ws1.send_bytes(b"\x00" * 3200)
+        assert ws1.receive_json()["type"] == "sentence"
+        with client.websocket_connect(f"/ws/realtime/{mid}") as ws2:
+            d = ws2.receive_json()
+            assert d["type"] == "error"
+            assert "正在记录中" in d["message"]
+    # 清理：ws1 退出后进入宽限期，这里直接停掉后台宽限任务
+    sess = main._live_sessions.pop(mid, None)
+    if sess and sess["grace_task"]:
+        sess["grace_task"].cancel()
+
+
+def test_realtime_reconnect_waits_for_disconnect_detection(client, monkeypatch):
+    """重连可能比服务端发现断线更早（心跳超时 + 积压解码滞后）：服务端应等待
+    旧连接转入暂存态再续录，而不是误报"另一个页面持有连接"。"""
+    _ws_fakes(monkeypatch)
+    mid = storage.create_live_meeting("ws-late")
+    engine = _FakeEngine()
+    engine.sentences = [{"text": "x", "start": 0, "end": 1, "spk": 0}]
+    tid = main.tasks.register_task(mid)["task_id"]
+    sess = {"engine": engine, "task_id": tid, "seen": 1,
+            "last_feed_at": time.time(), "grace_task": None}
+    main._live_sessions[mid] = sess
+
+    import threading
+
+    def park_later():
+        time.sleep(0.3)
+        sess["grace_task"] = mock.Mock()  # 非 None 即视为已暂存；resume 分支会调 cancel()
+
+    threading.Thread(target=park_later, daemon=True).start()
+    with client.websocket_connect(f"/ws/realtime/{mid}") as ws:
+        d = ws.receive_json()
+        assert d["type"] == "resumed", "应等待暂存并续录，而不是拒绝"
+        assert len(d["sentences"]) == 1
+    sess = main._live_sessions.pop(mid, None)
+    if sess and sess.get("grace_task") is not None:
+        try:
+            sess["grace_task"].cancel()
+        except Exception:
+            pass

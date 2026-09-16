@@ -24,7 +24,7 @@ Built on [FunASR](https://github.com/modelscope/FunASR) (speech recognition + sp
 - **Bring-your-own LLM** — local Ollama, or any OpenAI-compatible API (GLM / DeepSeek / Qwen / Kimi / OpenAI …)
 - **Configure everything in the browser** — data directory, LLM, hotwords, summary templates are all set via the web UI, no file editing
 - **Export** `.md` / `.txt` / `.srt` (md export uses real speaker names)
-- **Live streaming transcription** — open the microphone during a meeting; when stopped or disconnected, the transcript + audio are saved and shown immediately, then a background second pass upgrades them with accurate timestamps and speaker labels; after that, the same proofread → polish → summarize pipeline as uploads. Standard mode (built-in engine, all platforms). Enhanced mode (GPU engine) is shelved for now; the live page ships Standard mode only
+- **Live streaming transcription** — open the microphone during a meeting; a mid-meeting disconnect (machine sleep, tab suspension, network blip) auto-reconnects, and the server keeps the session alive for a 10-minute grace window so recording resumes seamlessly with the gap padded by silence to keep the timeline aligned; when stopped, the transcript + audio are saved and shown immediately, then a background second pass upgrades them with accurate timestamps and speaker labels; after that, the same proofread → polish → summarize pipeline as uploads. Standard mode (built-in engine, all platforms). Enhanced mode (GPU engine) is shelved for now; the live page ships Standard mode only
 - **Meeting library management** — tag meetings and filter by tag, rename any finished meeting, delete to trash or permanently; the trash view can restore or permanently delete
 - **Edit the minutes afterwards** — both the polished text and the summary can be edited and saved (the summary supports per-section structured editing as well as plain markdown)
 - **Resume stuck tasks** — if a restart leaves a task stuck, click "Resume task" on the detail page; an optional hourly cron can do it automatically
@@ -170,7 +170,7 @@ The core pipeline works: upload → recognition (with speaker diarization + time
 
 ## Live transcription
 
-In addition to "upload a recording then process it", Tingji supports live microphone transcription during meetings. When stopped or disconnected, the audio + streaming transcript are saved and shown immediately, with nothing to wait for; a background second pass then upgrades them with accurate timestamps and speaker labels and the page auto-reloads, after which the same proofread → polish → summarize pipeline as uploads applies.
+In addition to "upload a recording then process it", Tingji supports live microphone transcription during meetings. When stopped, the audio + streaming transcript are saved and shown immediately, with nothing to wait for; a background second pass then upgrades them with accurate timestamps and speaker labels and the page auto-reloads, after which the same proofread → polish → summarize pipeline as uploads applies. A mid-meeting disconnect (machine sleep, tab suspension, network blip) is not fatal: the page auto-reconnects and the server keeps the session for a 10-minute grace window; on reconnect, recording resumes seamlessly with the gap padded by silence so the timeline stays aligned. Only after the grace window expires without a reconnect does the server finalize what was recorded.
 
 One engine ships today:
 

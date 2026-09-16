@@ -47,6 +47,12 @@ class StreamEngine:
         """Return all PCM received so far (int16 mono)."""
         raise NotImplementedError
 
+    def pad_silence(self, samples: int) -> None:
+        """Append zero PCM to the recording buffer without decoding it.
+        Used to fill a reconnect gap so offline timestamps stay aligned
+        with wall-clock time."""
+        raise NotImplementedError
+
     async def close(self) -> None:
         pass
 
@@ -90,6 +96,8 @@ class FunASRStreamEngine(StreamEngine):
         return self._model
 
     def _pcm_to_float(self, pcm: bytes) -> np.ndarray:
+        # 奇数长度的脏帧不应炸掉整场实时会话：丢掉末尾多余的字节即可
+        pcm = pcm[: len(pcm) & ~1]
         arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
         return arr / 32768.0
 
@@ -271,6 +279,10 @@ class FunASRStreamEngine(StreamEngine):
     def pcm_bytes(self) -> bytes:
         return bytes(self._audio)
 
+    def pad_silence(self, samples: int) -> None:
+        if samples > 0:
+            self._audio.extend(b"\x00\x00" * samples)
+
     async def close(self) -> None:
         if self._closed:
             return
@@ -390,6 +402,10 @@ class SidecarStreamEngine(StreamEngine):
 
     def pcm_bytes(self) -> bytes:
         return bytes(self._audio)
+
+    def pad_silence(self, samples: int) -> None:
+        if samples > 0:
+            self._audio.extend(b"\x00\x00" * samples)
 
     async def close(self) -> None:
         if self._closed:

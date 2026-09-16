@@ -1487,9 +1487,47 @@ async def live_start(payload: dict):
     return {"meeting_id": meeting_id}
 
 
+# Parked live sessions: on a mid-meeting disconnect the engine is kept in
+# memory for a grace window instead of finalizing immediately, so a client
+# reconnect seamlessly resumes the same recording. 机器睡眠 / 标签页挂起 /
+# 网络抖动造成的会中断线，不再丢后续内容（2026-09-15 真实事故：断开 54s 后
+# 才被心跳超时感知，断线后的 5-10 分钟内容完全没有到达服务器）。
+_LIVE_GRACE_S = 600          # 重连宽限期：超时未重连自动落盘收尾
+_LIVE_PAD_CAP_S = 600        # 断线空档补静音上限（时间轴对齐用）
+_live_sessions: dict[str, dict] = {}
+
+
+async def _live_grace_finalize(meeting_id: str) -> None:
+    """断线宽限期到点仍未重连：按现有流程落盘兜底稿 + 后台二次识别。"""
+    try:
+        await asyncio.sleep(_LIVE_GRACE_S)
+    except asyncio.CancelledError:
+        return  # 宽限期内已重连
+    sess = _live_sessions.pop(meeting_id, None)
+    if sess is None:
+        return
+    engine = sess["engine"]
+    tid = sess["task_id"]
+    tasks.append_log(meeting_id, "warn", "重连超时，已保存已录制内容；断线期间的内容未录制")
+    try:
+        snap = engine.snapshot()
+        await tasks.finalize_live(meeting_id, stream.result_to_dict(snap),
+                                  engine.pcm_bytes(), stream.SAMPLE_RATE, config,
+                                  task_id=tid)
+    except Exception as e:
+        log.warning("grace finalize failed: %s", e)
+        tasks.update(tid, status="error", error=str(e), step="保存失败")
+    finally:
+        try:
+            await engine.close()
+        except Exception:
+            pass
+
+
 @app.websocket("/ws/realtime/{meeting_id}")
 async def realtime_ws(ws: WebSocket, meeting_id: str):
-    if storage.get_meeting(meeting_id) is None:
+    data = storage.get_meeting(meeting_id)
+    if data is None:
         await ws.close(code=4404)
         return
     await ws.accept()
@@ -1498,41 +1536,85 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
         await ws.close()
         return
 
-    engine = stream.make_engine(config)
-    storage.update_meta(meeting_id, status="live_recording")
-    tasks.append_log(meeting_id, "info", "实时记录开始")
-    seen = 0
-    # Register a task for the live session: the detail-page log/progress can
-    # attach to it, and resume's already-running check recognizes the meeting
-    # so the hourly cron won't mistake a healthy recording for a stale one.
-    live_task_id = tasks.register_task(meeting_id)["task_id"]
-    tasks.update(live_task_id, status="live_recording", step="实时记录中")
-
     async def _send(obj: dict):
         try:
             await ws.send_text(json.dumps(obj, ensure_ascii=False))
         except Exception:
             pass
 
+    sess = _live_sessions.get(meeting_id)
+    if sess is not None and sess.get("grace_task") is None:
+        # 断线检测有滞后（心跳超时 + 积压音频解码）：客户端重连可能比服务端
+        # 发现断线更早。给旧连接最多 10s 转入暂存态；真的是两个实时页同时开
+        # 着也只是多等几秒再拒绝，不影响正确性。
+        for _ in range(200):
+            await asyncio.sleep(0.05)
+            if sess.get("grace_task") is not None or _live_sessions.get(meeting_id) is not sess:
+                break
+        sess = _live_sessions.get(meeting_id)
+    if sess is not None and sess.get("grace_task") is not None:
+        # 宽限期内重连：复用同一个引擎，无缝续录。
+        sess["grace_task"].cancel()
+        sess["grace_task"] = None
+        engine = sess["engine"]
+        live_task_id = sess["task_id"]
+        seen = sess["seen"]
+        # 断线空档补静音，离线二次识别的时间轴才和现实时间对齐。
+        # 基准用 disconnect_at（服务端发现断线的时刻）而不是 last_feed_at：
+        # 后者会被积压解码的排空拖到断线之后，导致系统性少补。
+        gap_s = time.time() - (sess.get("disconnect_at") or sess["last_feed_at"])
+        if gap_s > 3:
+            engine.pad_silence(int(min(gap_s, _LIVE_PAD_CAP_S) * stream.SAMPLE_RATE))
+        snap = engine.snapshot()
+        await _send({"type": "resumed", "sentences": snap.sentences,
+                     "duration_ms": snap.duration_ms})
+        tasks.append_log(meeting_id, "info", f"实时连接已恢复，继续记录（中断约 {gap_s:.0f}s）")
+    elif sess is not None:
+        # 已有活跃连接在录这场会（多半是两个实时页都开着），拒绝第二个。
+        await _send({"type": "error", "message": "该会议正在记录中（另一个实时页持有连接）"})
+        await ws.close()
+        return
+    else:
+        status = (data.get("meta") or {}).get("status")
+        if status != "live_recording":
+            # 会话已收尾（重连来晚了/手动重复进入）：告诉客户端已结束，
+            # 前端据此跳详情页，而不是误以为还在录。
+            await _send({"type": "final", "meeting_id": meeting_id, "sentences": []})
+            await ws.close()
+            return
+        engine = stream.make_engine(config)
+        storage.update_meta(meeting_id, status="live_recording")
+        tasks.append_log(meeting_id, "info", "实时记录开始")
+        seen = 0
+        # Register a task for the live session: the detail-page log/progress can
+        # attach to it, and resume's already-running check recognizes the meeting
+        # so the hourly cron won't mistake a healthy recording for a stale one.
+        live_task_id = tasks.register_task(meeting_id)["task_id"]
+        tasks.update(live_task_id, status="live_recording", step="实时记录中")
+        sess = {"engine": engine, "task_id": live_task_id, "seen": 0,
+                "last_feed_at": time.time(), "grace_task": None}
+        _live_sessions[meeting_id] = sess
+        await engine.start(stream.load_hotwords(), config.asr.stream_language or None)
+
+    parked = False
     try:
-        hotwords = stream.load_hotwords()
-        await engine.start(hotwords, config.asr.stream_language or None)
         while True:
             msg = await ws.receive()
             if msg["type"] == "websocket.disconnect":
                 raise WebSocketDisconnect()
-            data = msg.get("bytes") or msg.get("text")
-            if data is None:
+            chunk = msg.get("bytes") or msg.get("text")
+            if chunk is None:
                 continue
-            if isinstance(data, str):
+            if isinstance(chunk, str):
                 try:
-                    cmd = json.loads(data)
+                    cmd = json.loads(chunk)
                 except Exception:
                     continue
                 if cmd.get("action") == "stop":
                     break
                 continue
-            result = await engine.feed(data)
+            result = await engine.feed(chunk)
+            sess["last_feed_at"] = time.time()
             asr.mark_stream_used()
             if result.partial:
                 await _send({"type": "partial", "text": result.partial,
@@ -1540,6 +1622,7 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
             for s in result.sentences[seen:]:
                 await _send({"type": "sentence", **s})
             seen = len(result.sentences)
+            sess["seen"] = seen
 
         final = await engine.finalize()
         await tasks.finalize_live(meeting_id, stream.result_to_dict(final),
@@ -1549,25 +1632,29 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                      "sentences": final.sentences})
         await ws.close()  # 干净收尾；客户端收到 final 即跳转，但避免裸断 TCP
     except WebSocketDisconnect:
-        tasks.append_log(meeting_id, "warn", "实时连接断开，尝试保存已录制内容")
-        try:
-            snap = engine.snapshot()
-            await tasks.finalize_live(meeting_id, stream.result_to_dict(snap),
-                                      engine.pcm_bytes(), stream.SAMPLE_RATE, config,
-                                      task_id=live_task_id)
-        except Exception as e:
-            log.warning("finalize on disconnect failed: %s", e)
-            tasks.update(live_task_id, status="error", error=str(e), step="保存失败")
+        # 断线不等于散会：暂存引擎进宽限期，客户端重连即无缝续录；
+        # 超时由 _live_grace_finalize 按现有流程落盘收尾。
+        parked = True
+        sess["disconnect_at"] = time.time()
+        tasks.append_log(meeting_id, "warn",
+                         f"实时连接断开，等待重连（{_LIVE_GRACE_S // 60} 分钟宽限，超时自动保存）")
+        sess["grace_task"] = asyncio.create_task(_live_grace_finalize(meeting_id))
     except Exception as e:
         log.exception("realtime ws error")
+        _live_sessions.pop(meeting_id, None)
         storage.update_meta(meeting_id, status="error", error=str(e))
         tasks.update(live_task_id, status="error", error=str(e), step="失败")
         await _send({"type": "error", "message": str(e)})
     finally:
-        try:
-            await engine.close()
-        except Exception:
-            pass
+        if not parked:
+            # 收尾路径（stop / 异常）在这里统一注销。注销晚于 finalize 是为了
+            # 挡住收尾窗口内的迟到重连：那时注册表里的会话还在且无宽限任务，
+            # 会走"已有活跃连接"分支被拒，不会被误认为可续录的新会话。
+            _live_sessions.pop(meeting_id, None)
+            try:
+                await engine.close()
+            except Exception:
+                pass
 
 
 @app.get("/api/realtime/info")

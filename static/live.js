@@ -7,6 +7,17 @@ let timerInterval = null;
 let startTime = 0;
 let stopFallbackTimer = null;  // B6: stop 后等不到 final 的兜底跳转
 
+// 断线续录状态：断线不跳走，自动重连，服务端宽限期内复用同一引擎无缝续录
+let stopping = false;          // 用户点了停止：其后的 onclose 是正常收尾
+let disconnected = false;      // 当前处于断线重连中
+let disconnectAt = 0;
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+let pendingStop = false;       // 断线中点了停止：重连成功后补发 stop
+const RECONNECT_DELAYS_S = [1, 2, 4, 8, 16, 30];
+const RECONNECT_MAX_MS = 10 * 60 * 1000;  // 与服务端宽限期对齐
+const origTitle = document.title;
+
 const $ = (id) => document.getElementById(id);
 
 // escapeHtml 见 static/common.js
@@ -60,6 +71,99 @@ function clearPartial() {
   if (partial) partial.remove();
 }
 
+function wsUrl() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const tokQs = window.__tingjiLanToken ? `?token=${encodeURIComponent(window.__tingjiLanToken)}` : "";
+  return `${proto}//${location.host}/ws/realtime/${meetingId}${tokQs}`;
+}
+
+function attachWsHandlers(sock) {
+  sock.onmessage = (ev) => {
+    let d;
+    try { d = JSON.parse(ev.data); } catch (e) { return; }  // B6: 畸形帧忽略，不抛
+    if (d.type === "sentence") {
+      clearPartial();
+      appendSentence(d);
+    } else if (d.type === "partial") {
+      updatePartial(d.text);
+    } else if (d.type === "resumed") {
+      // 宽限期内重连成功：用服务端快照重建列表（页面挂起/重载后 DOM 可能不完整）
+      disconnected = false;
+      reconnectAttempts = 0;
+      document.title = origTitle;
+      setStatus("已重连，继续实时记录…");
+      const ul = $("live-lines");
+      ul.innerHTML = "";
+      (d.sentences || []).forEach(appendSentence);
+      if (pendingStop) {
+        pendingStop = false;
+        stop();
+      }
+    } else if (d.type === "final") {
+      if (stopFallbackTimer) { clearTimeout(stopFallbackTimer); stopFallbackTimer = null; }
+      setStatus("保存完成，正在跳转…");
+      location.href = `/m/${d.meeting_id}`;
+    } else if (d.type === "error") {
+      setStatus("错误：" + d.message);
+      if ($("live-stop").classList.contains("hidden")) {
+        // 未进入录音态（如该会议已有活跃连接）：复位开始按钮
+        $("live-start").disabled = false;
+        cleanupAudio();
+      } else {
+        stop();
+      }
+    }
+  };
+
+  sock.onerror = () => { /* onclose 会紧跟着触发，统一在那里处理 */ };
+
+  sock.onclose = () => {
+    if (sock !== ws) return;   // 失败的重连尝试的旧 socket，忽略
+    if (stopping) return;      // 用户主动停止：stop() 里已安排兜底跳转
+    if (meetingId && !$("live-stop").classList.contains("hidden")) {
+      enterReconnect();        // 断线续录：不跳走，自动重连
+      return;
+    }
+    setStatus("连接已断开");
+    cleanupAudio();
+    $("live-start").disabled = false;
+  };
+}
+
+function enterReconnect() {
+  if (disconnected) return;
+  disconnected = true;
+  disconnectAt = Date.now();
+  reconnectAttempts = 0;
+  document.title = "⚠ 连接中断 - 听记实时记录";
+  setStatus("连接中断，正在自动重连…（恢复后继续记录，中断期间的内容不录制）");
+  scheduleReconnect();
+}
+
+function scheduleReconnect() {
+  if (!disconnected) return;
+  if (Date.now() - disconnectAt > RECONNECT_MAX_MS) {
+    // 超过服务端宽限期：服务端已自动保存，跳详情页看结果
+    setStatus("重连超时，已录制内容已自动保存，正在跳转详情页…");
+    cleanupAudio();
+    location.href = `/m/${meetingId}`;
+    return;
+  }
+  const d = RECONNECT_DELAYS_S[Math.min(reconnectAttempts, RECONNECT_DELAYS_S.length - 1)];
+  reconnectAttempts++;
+  reconnectTimer = setTimeout(tryReconnect, d * 1000);
+}
+
+function tryReconnect() {
+  if (!disconnected) return;
+  const nws = new WebSocket(wsUrl());
+  nws.onopen = () => {
+    ws = nws;
+    attachWsHandlers(ws);      // 后续动作等 resumed / final 消息驱动
+  };
+  nws.onclose = () => { if (disconnected && ws !== nws) scheduleReconnect(); };
+}
+
 async function start() {
   if (!window.isSecureContext) {
     setStatus("当前地址不是安全上下文，浏览器不会授予麦克风权限。请使用 http://localhost:8000 访问，或在 config.yaml 中设置 server.ssl.enabled: true 后通过 HTTPS 访问。");
@@ -85,9 +189,9 @@ async function start() {
     return;
   }
 
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const tokQs = window.__tingjiLanToken ? `?token=${encodeURIComponent(window.__tingjiLanToken)}` : "";
-  ws = new WebSocket(`${proto}//${location.host}/ws/realtime/${meetingId}${tokQs}`);
+  stopping = false;
+  ws = new WebSocket(wsUrl());
+  attachWsHandlers(ws);
 
   ws.onopen = async () => {
     setStatus("连接成功，正在请求麦克风…");
@@ -110,6 +214,7 @@ async function start() {
     const src = audioCtx.createMediaStreamSource(mediaStream);
     proc = audioCtx.createScriptProcessor(4096, 1, 1);
     proc.onaudioprocess = (e) => {
+      // 断线重连期间保持实时语义：不缓存断线期间的音频，恢复后从新内容继续
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       const floats = e.inputBuffer.getChannelData(0);
       const out = new Int16Array(floats.length);
@@ -129,40 +234,6 @@ async function start() {
     timerInterval = setInterval(updateTimer, 1000);
     setStatus("正在实时记录…");
   };
-
-  ws.onmessage = (ev) => {
-    let d;
-    try { d = JSON.parse(ev.data); } catch (e) { return; }  // B6: 畸形帧忽略，不抛
-    if (d.type === "sentence") {
-      clearPartial();
-      appendSentence(d);
-    } else if (d.type === "partial") {
-      updatePartial(d.text);
-    } else if (d.type === "final") {
-      if (stopFallbackTimer) { clearTimeout(stopFallbackTimer); stopFallbackTimer = null; }
-      setStatus("保存完成，正在跳转…");
-      location.href = `/m/${d.meeting_id}`;
-    } else if (d.type === "error") {
-      setStatus("错误：" + d.message);
-      stop();
-    }
-  };
-
-  ws.onerror = () => setStatus("连接出错");
-  ws.onclose = () => {
-    // B1: 录音中途断线（meetingId 已建 + stop 可见）→ 跳详情页，让 resume 流程
-    // 接管（后端 finalize_live 的 disconnect 分支已落盘，resume 能把 live_recording
-    // 标 error 或继续）。否则（连接在进入录音态前就失败）复位开始按钮，避免永久禁用。
-    if (meetingId && !$("live-stop").classList.contains("hidden")) {
-      setStatus("连接断开，正在跳转详情页…");
-      cleanupAudio();
-      location.href = `/m/${meetingId}`;
-      return;
-    }
-    setStatus("连接已断开");
-    cleanupAudio();
-    $("live-start").disabled = false;
-  };
 }
 
 function cleanupAudio() {
@@ -173,8 +244,14 @@ function cleanupAudio() {
 }
 
 function stop() {
+  stopping = true;
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ action: "stop" }));
+  } else if (disconnected) {
+    // 断线中点停止：立刻尝试重连，成功后补发 stop；连不上就靠服务端宽限期落盘
+    pendingStop = true;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    tryReconnect();
   }
   $("live-stop").disabled = true;
   setStatus("正在停止并保存…");
